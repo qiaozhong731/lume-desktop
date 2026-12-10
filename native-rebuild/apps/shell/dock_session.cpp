@@ -38,7 +38,8 @@ namespace lume::shell {
 using namespace platform::windows;
 namespace {
 constexpr UINT IconsUpdated = WM_APP + 0x7b1, RecycleDropped = WM_APP + 0x7b5,
-    SummonedDockDismissed = WM_APP + 0x7b6, EdgeSummonRequested = WM_APP + 0x7b7;
+    SummonedDockDismissed = WM_APP + 0x7b6, EdgeSummonRequested = WM_APP + 0x7b7,
+    StartPinnedLoaded = WM_APP + 0x7b8;
 constexpr UINT_PTR SettleTimer = 0x7b2, PollTimer = 0x7b3, PrepareTimer = 0x7b4;
 constexpr UINT SummonHotkeyId = 0x7b6;
 // Minimized windows as live thumbnails at the end of the Dock. Off: running
@@ -104,7 +105,8 @@ std::vector<std::string> Choose(HWND owner, bool folders) {
 bool SameItems(const std::vector<dock::Item>& a, const std::vector<dock::Item>& b) {
     return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](const auto& x, const auto& y) {
         return x.kind == y.kind && x.path == y.path && x.name == y.name && x.running == y.running &&
-               x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window;
+               x.orderIndex == y.orderIndex && x.previewPaths == y.previewPaths && x.window == y.window &&
+               x.target == y.target;
     });
 }
 bool CurrentDesktopAcceptsInput() {
@@ -164,6 +166,8 @@ struct DockSession::Impl {
     std::optional<NowPlaying> playing;
     ULONGLONG playingCheckedAt = 0;
     DockSystemTrayStatus trayStatus;
+    // Pictures of the notification-area icons shown in the Dock, by tray key.
+    std::map<std::string, std::shared_ptr<const WidgetBitmap>> trayBitmaps;
     lume::platform::windows::ControlCenterWindow controlCenter;
     lume::platform::windows::ControlCenterWindow::Material ControlCenterLook() const {
         using M = lume::platform::windows::ControlCenterWindow::Material;
@@ -213,7 +217,7 @@ struct DockSession::Impl {
                           return dock::CollectionItems(*collection, pathKey);
                       return std::vector<dock::Entry>{};
                   }
-                  return dock::LaunchpadItems(dock_sources::DesktopPaths(), prefs.added, prefs.order, pathKey,
+                  return dock::LaunchpadItems(dock_sources::LaunchpadSources(), prefs.added, prefs.order, pathKey,
                                               searchKey, prefs.collections, prefs.removed);
               },
               [this](const std::vector<dock::Entry>& all, const std::string& query) { return dock::Filter(all, query, searchKey); },
@@ -406,7 +410,7 @@ struct DockSession::Impl {
         std::size_t missingIcons=0;
         for(const auto& item:items)
             if(item.kind!=dock::Kind::Launchpad&&item.kind!=dock::Kind::Separator&&item.kind!=dock::Kind::Collection&&
-               item.kind!=dock::Kind::SystemTray&&
+               item.kind!=dock::Kind::SystemTray&&item.kind!=dock::Kind::TrayIcon&&
                !icons.Find(OrganizerWide(item.kind==dock::Kind::Lume?lumePath:item.path)))++missingIcons;
         const auto text = nlohmann::json{{"version", 1}, {"type", "dock-state"}, {"enabled", prefs.enabled},
             {"running", Running()}, {"visibleItems", items.size()}, {"layersVisible", dock.LayersVisible()},
@@ -426,6 +430,13 @@ struct DockSession::Impl {
         return OrganizerWide(text);
     }
     std::shared_ptr<const WidgetBitmap> Icon(const dock::Item& item) {
+        if (item.kind == dock::Kind::TrayIcon) {
+            // The program's own icon is sharper than the 16-32 px tray picture.
+            if (!item.runningProgram.empty())
+                if (const auto own = icons.Find(OrganizerWide(item.runningProgram))) return own;
+            const auto found = trayBitmaps.find(item.path);
+            return found == trayBitmaps.end() ? nullptr : found->second;
+        }
         const auto& path = item.kind == dock::Kind::Lume ? lumePath : item.path;
         return path.empty() ? nullptr : icons.Find(OrganizerWide(path));
     }
@@ -433,15 +444,18 @@ struct DockSession::Impl {
         if (!helper) return;
         std::vector<std::wstring> paths;
         if (!lumePath.empty()) paths.push_back(OrganizerWide(lumePath));
-        for (const auto& item : items)
-            if (item.kind != dock::Kind::Collection && !item.path.empty()) paths.push_back(OrganizerWide(item.path));
+        for (const auto& item : items) {
+            if (item.kind != dock::Kind::Collection && item.kind != dock::Kind::TrayIcon && !item.path.empty())
+                paths.push_back(OrganizerWide(item.path));
+            if (item.kind == dock::Kind::TrayIcon && !item.runningProgram.empty()) paths.push_back(OrganizerWide(item.runningProgram));
+        }
         // Keep collection previews warm before the rest of a large launchpad.
         for (const auto& collection : prefs.collections) {
             const auto members = dock::CollectionItems(collection, pathKey);
             for (std::size_t i = 0; i < std::min<std::size_t>(4, members.size()); ++i)
                 paths.push_back(OrganizerWide(members[i].path));
         }
-        for (const auto& entry : dock::LaunchpadItems(dock_sources::DesktopPaths(), prefs.added, prefs.order, pathKey, searchKey,
+        for (const auto& entry : dock::LaunchpadItems(dock_sources::LaunchpadSources(), prefs.added, prefs.order, pathKey, searchKey,
                                                       {}, prefs.removed))
                 paths.push_back(OrganizerWide(entry.path));
         unsigned dpi = dock.Handle() ? GetDpiForWindow(dock.Handle()) : 96;
@@ -486,7 +500,18 @@ struct DockSession::Impl {
         // The right side represents open apps independently of pinned shortcuts
         // and collections on the left.
         const bool managerOpen = managerVisible && managerVisible();
-        auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen);
+        // Notification-area icons: the chosen few go beside the control center,
+        // the rest join the running programs.
+        std::vector<dock::TrayEntry> tray;
+        {
+            std::map<std::string, std::shared_ptr<const WidgetBitmap>> bitmaps;
+            for (auto& icon : dock_sources::TrayIcons()) {
+                tray.push_back({icon.key, icon.name, icon.iconId, icon.right, icon.executable});
+                bitmaps[icon.key] = std::move(icon.bitmap);
+            }
+            trayBitmaps = std::move(bitmaps);
+        }
+        auto next = dock::DockItemsFor(prefs, targets, running, pathKey, lumePath, managerOpen, tray);
         // Minimized windows as thumbnails at the end (macOS style) are kept but
         // switched off: running programs show as icons after the separator.
         if constexpr (WindowThumbnails) if (prefs.showRunning) {
@@ -628,6 +653,8 @@ struct DockSession::Impl {
                                        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         SetTimer(helper, PollTimer, 3000, nullptr);
         SetTimer(helper, PrepareTimer, 2500, nullptr);
+        // Programs pinned to the Start menu join the launchpad once read.
+        dock_sources::RefreshStartPinned(helper, StartPinnedLoaded);
         return true;
     }
     void DestroyHelper() {
@@ -682,6 +709,10 @@ struct DockSession::Impl {
             auto paths = std::move(self->pendingRecycle);
             self->pendingRecycle.clear();
             if (!self->stopped && !paths.empty()) dock_sources::Recycle(self->dock.Handle(), paths);
+            return 0;
+        }
+        if (self && message == StartPinnedLoaded) {
+            if (!self->stopped && self->ready) { self->launchpad.Refresh(); self->UpdateIcons(); }
             return 0;
         }
         if (self && message == IconsUpdated) {
@@ -803,6 +834,11 @@ struct DockSession::Impl {
             dock_sources::ActivateWindow(item.window);
             SetTimer(helper, SettleTimer, 40, nullptr);
             return;
+        case dock::Kind::TrayIcon:
+            launchpad.Hide();
+            dock_sources::ClickTrayIcon(item.path, false);
+            SetTimer(helper, SettleTimer, 600, nullptr);
+            return;
         case dock::Kind::Separator: return;
         }
     }
@@ -861,6 +897,11 @@ struct DockSession::Impl {
         // Keep the clicked item's value alive until its command is handled.
         const auto item = index < items.size() ? std::optional<dock::Item>{items[index]} : std::nullopt;
         if (item && item->kind == dock::Kind::Collection) { CollectionMenu(item->path.substr(11), dock.Handle(), point); return; }
+        if (item && item->kind == dock::Kind::TrayIcon) {
+            // The program's own context menu, as on the taskbar.
+            dock_sources::ClickTrayIcon(item->path, true);
+            return;
+        }
         if (item && item->kind == dock::Kind::SystemTray) {
             controlCenter.Close();
             const UINT choice = Menu([&] { return LumeWidgetMenu::ShowDock(dock.Handle(), point, prefs.frosted, prefs.transparent, true); });
@@ -945,7 +986,7 @@ struct DockSession::Impl {
         auto next = prefs;
         const auto change = command == Pin ? dock::Pin(next, entry.path, pathKey)
                           : command == Unpin ? dock::Unpin(next, entry.path, pathKey)
-                          : command == RemoveAdded ? dock::RemoveFromLaunchpad(next, entry.path, dock_sources::DesktopPaths(), pathKey)
+                          : command == RemoveAdded ? dock::RemoveFromLaunchpad(next, entry.path, dock_sources::LaunchpadSources(), pathKey)
                           : command == RemoveFromCollectionCommand
                               ? dock::RemoveFromCollection(next, collectionId, entry.path, pathKey)
                           : dock::Change::Unchanged;

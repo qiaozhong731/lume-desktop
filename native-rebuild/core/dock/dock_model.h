@@ -96,7 +96,7 @@ std::vector<Entry> Filter(const std::vector<Entry>&, std::string_view query, con
 int PageCount(std::size_t items);
 std::vector<Entry> PageItems(const std::vector<Entry>&, int page);
 
-enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray };
+enum class Kind { Launchpad, Lume, Pinned, Running, Separator, Collection, Window, SystemTray, TrayIcon };
 struct RunningApp {
     std::string executable, name;
     bool asWindows = false;  // shown as its window thumbnails instead of a running icon
@@ -107,6 +107,14 @@ struct ProgramWindow {
     std::string executable, title;
     std::uint64_t handle = 0;
     bool minimized = false;
+};
+// A notification-area icon taken over by the Dock. `right` puts it in the right
+// block beside the control center; the others follow the running programs.
+// `key` identifies the icon, `iconId` changes whenever its picture does.
+struct TrayEntry {
+    std::string key, name, iconId;
+    bool right = false;
+    std::string executable;  // the owning program, when its own icon should be used
 };
 struct Item {
     Kind kind = Kind::Pinned;
@@ -139,10 +147,12 @@ void AppendWindows(std::vector<Item>&, const std::vector<ProgramWindow>&);
 std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
                             bool lumeVisible = true, int lumePosition = 0,
-                            std::string_view lumePath = {}, bool systemTray = false, bool showRunning = true);
+                            std::string_view lumePath = {}, bool systemTray = false, bool showRunning = true,
+                            const std::vector<TrayEntry>& tray = {});
 std::vector<Item> DockItemsFor(const Preferences&, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
-                            std::string_view lumePath = {}, bool managerOpen = false);
+                            std::string_view lumePath = {}, bool managerOpen = false,
+                            const std::vector<TrayEntry>& tray = {});
 
 enum class Change { Invalid, Unchanged, Changed, Limit };
 Change Pin(Preferences&, std::string_view path, const TextKey& pathKey);

@@ -1,6 +1,8 @@
 #pragma once
 #include "core/dock/dock_model.h"
+#include "platform/windows/widget_ui/widget_canvas.h"
 #include <windows.h>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -36,4 +38,25 @@ bool Recycle(HWND owner, const std::vector<std::string>& paths);
 // Registers the desktop folders for shell change notifications to `window`.
 ULONG WatchDesktop(HWND window, UINT message);
 void StopWatching(ULONG registration);
+// A notification-area icon. `right` marks the ones that sit beside the control
+// center (Bluetooth, USB, Realtek audio manager, NVIDIA settings). `iconId`
+// changes whenever the program swaps its picture.
+struct TrayIcon {
+    std::string key, name, executable, iconId;
+    bool right = false;
+    std::shared_ptr<const WidgetBitmap> bitmap;
+};
+// Visible and overflow tray icons (Explorer's own volume/network/battery icons
+// and Lume's own are left out). Right-block icons come last, in a fixed order.
+std::vector<TrayIcon> TrayIcons();
+// Clicks the icon's tray button as the pointer would; false when it is gone.
+bool ClickTrayIcon(const std::string& key, bool right);
+// Desktop shortcuts pinned to the Windows Start menu, as last read by
+// RefreshStartPinned (empty until the first read finishes).
+std::vector<std::string> StartPinnedPaths();
+// Re-reads the Start menu pins on a worker thread; posts `message` to `notify`
+// when the list changed.
+void RefreshStartPinned(HWND notify, UINT message);
+// What the launchpad lists besides added items: desktop entries and Start pins.
+std::vector<std::string> LaunchpadSources();
 }  // namespace lume::platform::windows::dock_sources

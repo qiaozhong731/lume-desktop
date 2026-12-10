@@ -404,7 +404,8 @@ std::vector<Entry> PageItems(const std::vector<Entry>& items, int page) {
 
 std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
-                            bool lumeVisible, int lumePosition, std::string_view lumePath, bool systemTray, bool showRunning) {
+                            bool lumeVisible, int lumePosition, std::string_view lumePath, bool systemTray, bool showRunning,
+                            const std::vector<TrayEntry>& tray) {
     std::vector<Item> items{{Kind::Launchpad, {}, "\xe5\x90\xaf\xe5\x8a\xa8\xe5\x8f\xb0", false}};
     const auto lumeSlot = std::clamp(lumePosition, 0, static_cast<int>(pinned.size()));
     const auto addLume = [&] {
@@ -435,8 +436,8 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
         }
     }
     if (lumeSlot == static_cast<int>(pinned.size())) addLume();
+    std::vector<Item> extra;
     if (showRunning) {
-        std::vector<Item> extra;
         std::set<std::string> shown;
         for (const auto& app : running) {
             const auto key = pathKey(app.executable);
@@ -444,14 +445,34 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
             if (app.asWindows) continue;  // its window thumbnails stand for it
             extra.push_back({Kind::Running, app.executable, app.name.empty() ? EntryName(app.executable) : app.name, true});
         }
-        if (!extra.empty()) {
-            items.push_back({Kind::Separator, {}, {}, false});
-            items.insert(items.end(), extra.begin(), extra.end());
-        }
     }
-    if (systemTray) {
+    // Notification-area icons: most join the running programs in the middle
+    // block; the chosen few sit with the control center in the right block.
+    // A program already in the Dock (pinned, or running and shown) keeps that
+    // icon; its tray icon is dropped, as is a second tray icon of one program.
+    std::set<std::string> inDock;
+    for (std::size_t i = 0; i < pinned.size(); ++i)
+        inDock.insert(pathKey(i < targets.size() && !targets[i].empty() ? targets[i] : pinned[i]));
+    if (showRunning) inDock.insert(runningKeys.begin(), runningKeys.end());
+    std::vector<Item> rightTray;
+    for (const auto& entry : tray) {
+        if (!entry.executable.empty()) {
+            const auto key = pathKey(entry.executable);
+            if (!key.empty() && !inDock.insert(key).second) continue;
+        }
+        Item item{Kind::TrayIcon, entry.key, entry.name, false};
+        item.target = entry.iconId;
+        item.runningProgram = entry.executable;
+        (entry.right ? rightTray : extra).push_back(std::move(item));
+    }
+    if (!extra.empty()) {
+        items.push_back({Kind::Separator, {}, {}, false});
+        items.insert(items.end(), extra.begin(), extra.end());
+    }
+    if (systemTray || !rightTray.empty()) {
         if (!items.empty() && items.back().kind != Kind::Separator) items.push_back({Kind::Separator, {}, {}, false});
-        items.push_back({Kind::SystemTray, {}, "控制中心", false});
+        items.insert(items.end(), rightTray.begin(), rightTray.end());
+        if (systemTray) items.push_back({Kind::SystemTray, {}, "控制中心", false});
     }
     return items;
 }
@@ -479,7 +500,8 @@ void AppendWindows(std::vector<Item>& items, const std::vector<ProgramWindow>& w
 
 std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::string>& targets,
                             const std::vector<RunningApp>& running, const TextKey& pathKey,
-                            std::string_view lumePath, bool managerOpen) {
+                            std::string_view lumePath, bool managerOpen,
+                            const std::vector<TrayEntry>& tray) {
     auto openApps = running;
     // Window enumeration excludes our own process so resident widgets never
     // become running apps. Add only the open manager, even if its pin is hidden.
@@ -488,7 +510,7 @@ std::vector<Item> DockItemsFor(const Preferences& prefs, const std::vector<std::
             return pathKey(app.executable) == pathKey(lumePath);
         })) openApps.push_back({std::string(lumePath), "Lume"});
     auto items = DockItems(prefs.pinned, targets, openApps, pathKey, prefs.lumeVisible, prefs.lumePosition, lumePath,
-                           SystemTrayAvailable && prefs.controlCenter, prefs.showRunning);
+                           SystemTrayAvailable && prefs.controlCenter, prefs.showRunning, tray);
     std::vector<Item> groups;
     for (const auto& id : prefs.dockCollections) {
         const auto* collection = FindCollection(prefs, id);
