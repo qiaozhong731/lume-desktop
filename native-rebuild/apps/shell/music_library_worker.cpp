@@ -13,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <cwctype>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -108,6 +109,10 @@ struct MusicLibraryWorker::Impl {
         // 本 fork：空表示不过滤，页面是匹配结果上的一个窗口。
         std::string query;
         Action action = Action::None;
+        // 本 fork：文件夹导入后播放时，从随机一首开始。
+        bool shuffle = false;
+        // 本 fork：Play 的队列顺序（页面列表的排序）；空表示用库的原有顺序。
+        std::vector<std::string> order;
         std::uint64_t generation = 0, artworkEpoch = 0;
         explicit Request(Kind input) : kind(input) {}
     };
@@ -320,6 +325,63 @@ struct MusicLibraryWorker::Impl {
         return track;
     }
 
+    // 本 fork：库里位于 folder（含子文件夹）下的歌曲，按路径排序成播放队列。
+    // 只用库缓存里已经过导入校验的歌曲，并逐首重新校验，和 Play 一样取得播放授权。
+    void FolderQueue(MusicLibrarySession& session, const std::wstring& folder, bool shuffle,
+        MusicLibraryWorkerResult& out) {
+        const auto lowered = [](std::wstring text) {
+            for (auto& c : text) c = c == L'/' ? L'\\' : static_cast<wchar_t>(towlower(c));
+            return text;
+        };
+        // Library sources are final paths (long names, real case, no \\?\ prefix):
+        // resolve the folder the same way, so a short 8.3 name or a junction still matches.
+        std::wstring resolved = folder;
+        const HANDLE directory = CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (directory != INVALID_HANDLE_VALUE) {
+            std::wstring buffer(32768, L'\0');
+            const auto length = GetFinalPathNameByHandleW(directory, buffer.data(),
+                static_cast<DWORD>(buffer.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            if (length > 0 && length < buffer.size()) {
+                buffer.resize(length);
+                if (buffer.rfind(L"\\\\?\\", 0) == 0) buffer.erase(0, 4);
+                resolved = std::move(buffer);
+            }
+            CloseHandle(directory);
+        }
+        auto prefix = lowered(std::filesystem::path(resolved).lexically_normal().wstring());
+        if (prefix.empty()) return;
+        if (prefix.back() != L'\\') prefix += L'\\';
+        struct Entry { std::wstring title, path; std::string id; };
+        std::vector<Entry> inside;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (const auto& track : cache) {
+                auto path = lowered(std::filesystem::path(Wide(track.source)).lexically_normal().wstring());
+                if (path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0)
+                    inside.push_back({Wide(track.title), std::move(path), track.id});
+            }
+        }
+        // 和本地列表默认的「按歌名」排序一致：中文按拼音（zh-CN 排序规则），同名再按路径。
+        std::stable_sort(inside.begin(), inside.end(), [](const Entry& a, const Entry& b) {
+            const int order = CompareStringEx(L"zh-CN", LINGUISTIC_IGNORECASE, a.title.c_str(),
+                static_cast<int>(a.title.size()), b.title.c_str(), static_cast<int>(b.title.size()),
+                nullptr, nullptr, 0);
+            if (order == CSTR_LESS_THAN) return true;
+            if (order == CSTR_GREATER_THAN) return false;
+            return a.path < b.path;
+        });
+        for (const auto& [title, path, id] : inside) {
+            if (out.playTracks.size() >= music::kMaxMusicTracks) break;
+            if (const auto track = Validate(session, id)) out.playTracks.push_back(*track);
+        }
+        if (out.playTracks.empty()) return;
+        std::size_t start = 0;
+        if (shuffle) start = static_cast<std::size_t>(GetTickCount64() % out.playTracks.size());
+        out.playId = out.playTracks[start].id;
+    }
+
     Result Execute(MusicLibrarySession& session, const Request& request,
         std::unique_ptr<platform::windows::WallpaperMediaServer>& media) {
         Result result;
@@ -358,6 +420,8 @@ struct MusicLibraryWorker::Impl {
             out.imported = session.Import(request.paths);
             out.error = out.imported->error;
             Cache(session);
+            if (request.action == Action::Play && out.error.empty() && request.paths.size() == 1)
+                FolderQueue(session, request.paths.front(), request.shuffle, out);
             break;
         case Kind::Remove:
             if (!session.Remove(request.id)) out.error = session.LastError();
@@ -379,7 +443,13 @@ struct MusicLibraryWorker::Impl {
             if (!cacheReady) Cache(session);
             const auto selected = Validate(session, request.id);
             if (!selected) { out.error = "track-unavailable"; break; }
-            if (request.action == Action::Play) {
+            if (request.action == Action::Play && !request.order.empty()) {
+                for (const auto& candidate : request.order) {
+                    if (out.playTracks.size() >= music::kMaxMusicTracks) break;
+                    const auto track = candidate == request.id ? selected : Validate(session, candidate);
+                    if (track) out.playTracks.push_back(*track);
+                }
+            } else if (request.action == Action::Play) {
                 std::vector<music::Track> candidates;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -581,6 +651,14 @@ bool MusicLibraryWorker::Import(std::vector<std::wstring> paths) {
     request.paths = std::move(paths);
     return impl_->Submit(std::move(request));
 }
+bool MusicLibraryWorker::ImportFolder(std::wstring folder, bool shuffle) {
+    if (folder.empty() || folder.size() > 32767 || folder.find(L'\0') != std::wstring::npos) return false;
+    Impl::Request request(Impl::Kind::Import);
+    request.paths = {std::move(folder)};
+    request.action = Action::Play;
+    request.shuffle = shuffle;
+    return impl_->Submit(std::move(request));
+}
 bool MusicLibraryWorker::Remove(std::string id) {
     if (!Id(id)) return false;
     Impl::Request request(Impl::Kind::Remove);
@@ -610,6 +688,15 @@ bool MusicLibraryWorker::Play(std::string id, Action action) {
         return false;
     Impl::Request request(Impl::Kind::Play);
     request.id = std::move(id); request.action = action;
+    return impl_->Submit(std::move(request));
+}
+bool MusicLibraryWorker::PlayOrdered(std::string id, std::vector<std::string> order) {
+    if (!Id(id) || order.empty() || order.size() > music::kMaxMusicTracks ||
+        std::find(order.begin(), order.end(), id) == order.end() ||
+        !std::all_of(order.begin(), order.end(), [](const auto& item) { return Id(item); }))
+        return false;
+    Impl::Request request(Impl::Kind::Play);
+    request.id = std::move(id); request.action = Action::Play; request.order = std::move(order);
     return impl_->Submit(std::move(request));
 }
 bool MusicLibraryWorker::SaveQueue(music::MusicSnapshot snapshot, bool retry) {

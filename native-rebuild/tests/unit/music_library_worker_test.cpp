@@ -163,6 +163,53 @@ int main() {
     const auto root = UniqueTestDirectory(fs::temp_directory_path(), "lume-library-worker-");
     try {
         {
+            // A folder import walks subfolders and plays only that folder, by title like the list's default sort.
+            const auto folder = root / "folder-import";
+            fs::create_directories(folder / "sub" / "deeper");
+            Mp3(folder / "b.mp3");  // path order b, a, c; title order a, b, c
+            Write(folder / "sub" / "a.wav", "RIFF");
+            Mp3(folder / "sub" / "deeper" / "c.mp3");
+            Write(folder / "sub" / "notes.txt", "not audio");
+            const auto outside = root / "folder-import-outside.mp3";
+            Mp3(outside);
+            MusicLibraryWorker folders({root / "folder-import-state", {}});
+            Check(!folders.ImportFolder(L"", false), "empty folder rejected");
+            Check(folders.Import({outside.wstring()}), "outside import scheduled");
+            Idle(folders);
+            Check(folders.ImportFolder(folder.wstring(), false), "folder import scheduled");
+            auto results = Idle(folders);
+            Check(results.size() == 1 && results[0].imported && results[0].imported->added == 3 &&
+                results[0].action == Action::Play, "folder import adds every nested audio file");
+            const auto& queue = results[0].playTracks;
+            Check(queue.size() == 3 && results[0].playId == queue[0].id, "folder queue starts at its first song");
+            Check(queue[0].source.find("a.wav") != std::string::npos &&
+                queue[1].source.find("b.mp3") != std::string::npos &&
+                queue[2].source.find("c.mp3") != std::string::npos, "folder queue follows title order");
+            // Playing from the list keeps the list's own order.
+            const std::vector<std::string> listed{queue[2].id, queue[0].id, queue[1].id};
+            Check(!folders.PlayOrdered(queue[0].id, {queue[1].id}) && !folders.PlayOrdered(queue[0].id, {}),
+                "an order must contain the selected song");
+            Check(folders.PlayOrdered(queue[0].id, listed), "ordered play scheduled");
+            const auto ordered = Idle(folders);
+            Check(ordered.size() == 1 && ordered[0].action == Action::Play && ordered[0].playId == queue[0].id &&
+                ordered[0].playTracks.size() == 3 && ordered[0].playTracks[0].id == listed[0] &&
+                ordered[0].playTracks[1].id == listed[1] && ordered[0].playTracks[2].id == listed[2],
+                "ordered play follows the list order");
+            Check(Json::parse(results[0].state).at("total") == 4, "library keeps the earlier import");
+            Check(folders.ImportFolder(folder.wstring(), true), "shuffled folder import scheduled");
+            results = Idle(folders);
+            Check(results.size() == 1 && results[0].playTracks.size() == 3 &&
+                std::any_of(results[0].playTracks.begin(), results[0].playTracks.end(),
+                    [&](const auto& track) { return track.id == results[0].playId; }),
+                "shuffled folder import starts at one of its songs");
+            const auto empty = root / "folder-import-empty";
+            fs::create_directories(empty);
+            Check(folders.ImportFolder(empty.wstring(), false), "empty folder import scheduled");
+            results = Idle(folders);
+            Check(results.size() == 1 && results[0].playTracks.empty() && results[0].playId.empty(),
+                "a folder without songs leaves the queue alone");
+        }
+        {
             const auto audio=root/"late-cover.mp3";
             Mp3(audio,"no embedded image");
             MusicLibraryWorker covers({root/"late-cover-state",{}});

@@ -231,6 +231,7 @@ function sidebar(state, view, library) {
       <div class="MusicPlaylistItems">${playlists.length ? playlists.map(item => `<button type="button" class="MusicPlaylistItem" data-music-playlist="${escapeHtml(musicCollectionKey(item))}" aria-current="${musicCollectionKey(item)===view.playlistId?'page':'false'}">${artwork(item,'MusicPlaylistArtwork')}<span>${escapeHtml(item.title)}</span></button>`).join('') : `<p class="MusicPlaylistEmpty">${empty}</p>`}</div></section>
     <div class="MusicLocalLibrary">${navButton('local','本地音乐','queue',view.nav)}
       <button class="MusicImportButton" type="button" data-music-action="import-local">${icon('upload')}<span>导入本地音乐</span></button>
+      <button class="MusicImportButton" type="button" data-music-action="import-folder" title="选择一个文件夹，连同子文件夹里的音乐一起导入并播放"${library.localSyncing ? ' disabled' : ''}>${icon('folder')}<span>导入本地音乐夹</span></button>
       <button class="MusicImportButton" type="button" data-music-action="sync-lx"${library.localSyncing ? ' disabled' : ''}>${icon('recent')}<span>下载 LX 歌单音频</span></button>
       <button class="MusicImportButton" type="button" data-music-action="sync-lx-lyrics"${library.localSyncing ? ' disabled' : ''}>${icon('recent')}<span>同步 LX 歌词</span></button>
       <button class="MusicImportButton" type="button" data-music-action="choose-lx-folder"${library.localSyncing ? ' disabled' : ''}>${icon('folder')}<span>更换同步文件夹</span></button>
@@ -254,6 +255,7 @@ function guestState(library) {
     <p>扫码连接音乐平台账户。</p></div>
     <div class="MusicProviderButtons">${musicProviderButtons(library.accounts)}</div>
     <button class="MusicTextButton" type="button" data-music-action="import-local">${icon('upload')}导入本地音乐</button>
+    <button class="MusicTextButton" type="button" data-music-action="import-folder">${icon('folder')}导入本地音乐夹</button>
   </section>`;
 }
 
@@ -315,6 +317,28 @@ export function sortedLocalTracks(tracks,view={}) {
   return localDesc?list.reverse():list;
 }
 
+function listTerms(view, library) {
+  return [library.signedIn?'':view.search,view.listQuery].filter(Boolean).map(value=>value.trim().toLocaleLowerCase());
+}
+function filterListTracks(tracks, view, library) {
+  const terms=listTerms(view,library);
+  return tracks.filter(track=>terms.every(term=>[track.title,track.artist,track.album]
+    .some(value=>text(value).toLocaleLowerCase().includes(term))));
+}
+
+// 本 fork：本地音乐列表里点歌播放时，播放队列按列表当前显示的顺序（筛选 + 排序 + 正倒序）排列。
+// 返回包含 id 的一段（最多 512 首）；不在本地列表视图或找不到 id 时返回空数组，原生侧沿用库顺序。
+export const MUSIC_LOCAL_ORDER_LIMIT = 512;
+export function localPlayOrder(library = {}, view = {}, id = '') {
+  if (view.search || view.nav !== 'local' || !Array.isArray(library.localTracks)) return [];
+  const ids = sortedLocalTracks(filterListTracks(library.localTracks, view, library), view)
+    .filter(track => track.available !== false && typeof track.id === 'string').map(track => track.id);
+  const index = ids.indexOf(id);
+  if (index < 0) return [];
+  const begin = Math.max(0, Math.min(index - 128, ids.length - MUSIC_LOCAL_ORDER_LIMIT));
+  return ids.slice(begin, begin + MUSIC_LOCAL_ORDER_LIMIT);
+}
+
 function homeContent(state, view, library) {
   const isLocal = !view.search && view.nav === 'local';
   if (!isLocal && !library.signedIn && !view.search) return guestState(library);
@@ -324,9 +348,8 @@ function homeContent(state, view, library) {
     view.nav === 'recent' ? library.recent || [] : collection?.tracks || library.tracks || [];
   const recommended = !view.search && ['recommendations','albums'].includes(view.nav) && !view.playlistId && library.signedIn ? library.recommendations || [] : [];
   const title = view.search ? '搜索结果' : isLocal ? '本地音乐' : collection?.title || ({favorites:'喜欢',recent:'最近播放',albums:'探索',playlists:'歌单'})[view.nav] || '为你推荐';
-  const terms=[library.signedIn?'':view.search,view.listQuery].filter(Boolean).map(value=>value.trim().toLocaleLowerCase());
-  const filtered=tracks.filter(track=>terms.every(term=>[track.title,track.artist,track.album]
-    .some(value=>text(value).toLocaleLowerCase().includes(term))));
+  const terms=listTerms(view,library);
+  const filtered=filterListTracks(tracks,view,library);
   // 本 fork：本地列表排序。
   // 下拉只选【字段】，正序／倒序由右边的按钮单独切 —— 之前把两个方向
   // 都塞进列表里，选项翻倍还容易选错。

@@ -8,6 +8,11 @@ const text=(value,max)=>typeof value==='string'&&value.length<=max&&!/[\u0000-\u
 const displayText=value=>typeof value==='string'&&value.length<=512&&new TextEncoder().encode(value).length<=512&&
   !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value);
 const id=value=>text(value,96)&&/^local-\d+$/.test(value);
+const order=(value,selected)=>{
+  if(typeof value!=='string'||value.length>32000)return false;
+  const ids=value.split(',');
+  return ids.length<=512&&ids.every(id)&&new Set(ids).size===ids.length&&ids.includes(selected);
+};
 const artwork=value=>{
   if(value==='')return true;
   // The media server mints cover leases at /<64-hex>/cover.png and video leases at
@@ -28,6 +33,8 @@ export function validMusicLibraryCommand(action,fields) {
   // 本 fork：选定歌单后开始同步。
   if(action==='sync-lx-list'||action==='sync-lx-lyrics')return exact(fields,['id'])&&text(fields.id,128)&&fields.id.length>0;
   if(action==='set-lx-resolver')return exact(fields,['resolver'])&&text(fields.resolver,2048);
+  // 本 fork：play 可附带列表顺序（逗号分隔的本地 id，最多 512 个、不重复、含 id 本身）。
+  if(action==='play'&&Object.hasOwn(fields,'order'))return exact(fields,['id','order'])&&id(fields.id)&&order(fields.order,fields.id);
   return ['play','enqueue','insertNext','remove'].includes(action)&&exact(fields,['id'])&&id(fields.id);
 }
 export function validMusicLibraryMessage(message) {
@@ -145,7 +152,8 @@ export function createMusicLibrary({send,onChange,onError}={}) {
     // Load the bounded local library once. The view sorts the whole result
     // before slicing it into 100-song pages, so sorting never stops at a page.
     page:(_offset,query='')=>post('page',query?{offset:0,limit:LOAD_LIMIT,query}:{offset:0,limit:LOAD_LIMIT}),
-    play:id=>post('play',{id}),
+    // 本 fork：order 为列表当前顺序的一段 id；空时由原生侧沿用库顺序。
+    play:(id,order=[])=>post('play',Array.isArray(order)&&order.length?{id,order:order.join(',')}:{id}),
     enqueue:(id,next=false)=>post(next?'insertNext':'enqueue',{id}),
     remove:id=>post('remove',{id}),
     setVisible(value) {

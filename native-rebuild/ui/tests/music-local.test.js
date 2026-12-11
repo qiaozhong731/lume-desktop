@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createBridge} from "../bridge.js";
-import {initialMusicState, musicPage, sortedLocalTracks} from "../music.js";
+import {initialMusicState, musicPage, sortedLocalTracks, localPlayOrder} from "../music.js";
 import {mountMusicDrop} from "../music-drop.js";
 
 test("music page exposes a local import control and isolated drop zone", () => {
@@ -114,4 +114,45 @@ test("music drop only accepts files inside the enabled local zone", () => {
   assert.match(errors.at(-1), /32/);
   unmount();
   assert.equal(handlers.size, 0);
+});
+
+test("playing from the local list queues songs in the list's displayed order", () => {
+  const tracks=['Charlie','alpha','Bravo','delta'].map((title,index)=>({id:`local-${index+1}`,title,artist:'',album:'',
+    duration:10+index,available:index!==3,error:''}));
+  const library={signedIn:false,localTracks:tracks};
+  const titles=order=>order.map(id=>tracks.find(track=>track.id===id).title);
+  // Default title sort, unavailable songs left out, selected song included.
+  assert.deepEqual(titles(localPlayOrder(library,{nav:'local',localSort:'title'},'local-3')),['alpha','Bravo','Charlie']);
+  assert.deepEqual(titles(localPlayOrder(library,{nav:'local',localSort:'title',localDesc:true},'local-3')),['Charlie','Bravo','alpha']);
+  assert.deepEqual(titles(localPlayOrder(library,{nav:'local',localSort:'duration'},'local-1')),['Charlie','alpha','Bravo']);
+  // A list filter narrows the queue to what is shown.
+  assert.deepEqual(titles(localPlayOrder(library,{nav:'local',localSort:'title',listQuery:'a'},'local-2')),['alpha','Bravo','Charlie']);
+  assert.deepEqual(titles(localPlayOrder(library,{nav:'local',localSort:'title',listQuery:'br'},'local-3')),['Bravo']);
+  // Outside the local list, or for a song not in it, the native library order is kept.
+  assert.deepEqual(localPlayOrder(library,{nav:'favorites'},'local-1'),[]);
+  assert.deepEqual(localPlayOrder(library,{nav:'local',search:'x'},'local-1'),[]);
+  assert.deepEqual(localPlayOrder(library,{nav:'local'},'local-9'),[]);
+  // A large list is cut to a 512-song window that contains the selected song.
+  const many=Array.from({length:800},(_,index)=>({id:`local-${index+1}`,title:`Song ${String(index).padStart(3,'0')}`,available:true}));
+  const window=localPlayOrder({localTracks:many},{nav:'local',localSort:'title'},'local-700');
+  assert.equal(window.length,512);
+  assert.ok(window.includes('local-700'));
+  assert.equal(window.at(-1),'local-800');
+});
+
+test("the library bridge accepts a bounded play order that contains the song", async () => {
+  const {validMusicLibraryCommand,createMusicLibrary}=await import("../music-library.js");
+  assert.ok(validMusicLibraryCommand('play',{id:'local-2',order:'local-1,local-2'}));
+  assert.ok(validMusicLibraryCommand('play',{id:'local-2'}));
+  assert.ok(!validMusicLibraryCommand('play',{id:'local-2',order:'local-1,local-3'}));
+  assert.ok(!validMusicLibraryCommand('play',{id:'local-2',order:'local-2,local-2'}));
+  assert.ok(!validMusicLibraryCommand('play',{id:'local-2',order:'local-2,C:/x.mp3'}));
+  assert.ok(!validMusicLibraryCommand('enqueue',{id:'local-2',order:'local-2'}));
+  const many=Array.from({length:513},(_,index)=>`local-${index+1}`).join(',');
+  assert.ok(!validMusicLibraryCommand('play',{id:'local-1',order:many}));
+  const sent=[];
+  const library=createMusicLibrary({send:(action,fields)=>{sent.push({action,fields});return true;}});
+  assert.ok(library.play('local-2',['local-1','local-2']));
+  assert.ok(library.play('local-3'));
+  assert.deepEqual(sent,[{action:'play',fields:{id:'local-2',order:'local-1,local-2'}},{action:'play',fields:{id:'local-3'}}]);
 });

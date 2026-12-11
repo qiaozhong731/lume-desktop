@@ -20,6 +20,8 @@ public:
         std::function<bool(std::string)> remove;
         std::function<bool(std::string, MusicLibraryPlaybackAction)> play;
         std::function<bool(const music::MusicSnapshot&)> saveQueue;
+        // 本 fork：按页面列表的顺序播放（id 必在 order 中）。
+        std::function<bool(std::string, std::vector<std::string>)> playOrdered = {};
     };
     struct PlaybackPort {
         std::function<std::uint64_t()> sessionId;

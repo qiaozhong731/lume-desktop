@@ -1,4 +1,4 @@
-import {initialMusicState, normalizeMusicState, musicCommand, musicPage, sortedLocalTracks, updateMusicPlayback} from "./music.js";
+import {initialMusicState, normalizeMusicState, musicCommand, musicPage, sortedLocalTracks, localPlayOrder, updateMusicPlayback} from "./music.js";
 import {lxSyncSummary} from './music-library.js';
 import {DEFAULT_MUSIC_VISUALIZER, mountMusicVisualizer, resolveMusicVisualizer} from "./music-visualizer.js";
 import {musicCollectionKey} from './music-collections.js';
@@ -1102,7 +1102,8 @@ export function mountMusicView(root, {snapshot = initialMusicState(), viewState,
     else if(action==='online-play') {
       if(rowId&&online?.request('play',{id:rowId}))render({screen:'player'});
     } else if(action==='local-play') {
-      if(rowId&&localLibrary?.play(rowId))render({screen:'player'});
+      // 本 fork：队列跟随列表当前的排序，「顺序播放」才和列表看到的一致。
+      if(rowId&&localLibrary?.play(rowId,localPlayOrder(pageLibrary(),view,rowId)))render({screen:'player'});
     } else if(action==='local-enqueue'&&rowId)localLibrary?.enqueue(rowId,false);
     else if(action==='local-next'&&rowId)localLibrary?.enqueue(rowId,true);
     else if(action==='local-remove'&&rowId)localLibrary?.remove(rowId);
@@ -1152,6 +1153,11 @@ export function mountMusicView(root, {snapshot = initialMusicState(), viewState,
     }
     else if (action === "close-panel") closePanel();
     else if (action === "import-local") surface.querySelector("[data-music-file-input]")?.click();
+    // 本 fork：选文件夹（递归子文件夹）导入，导入完成后由原生侧直接播放该文件夹。
+    else if (action === "import-folder") {
+      if (localLibrary?.state.sync?.active === true) { notice("正在同步，请等待完成"); return; }
+      if (!(localLibrary?.importFolder?.() === true)) notice("无法导入文件夹");
+    }
     // 本 fork：正序／倒序切换按钮（不是 select，所以走 click 不是 change）。
     else if (button.matches?.('[data-music-local-desc]') || action === 'local-desc') {
       render({ localDesc: !(view.localDesc === true), localPage: 0 });

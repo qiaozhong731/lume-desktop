@@ -1040,7 +1040,8 @@ struct DesktopApplication::State {
             if(FAILED(shown)&&shown!=static_cast<HRESULT>(0x800704C7L))musicLibraryCoordinator.Failure("unavailable");
             return;
         }
-        if(!musicLibrary.Import(std::vector<std::wstring>{chosen}))musicLibraryCoordinator.Failure("busy");
+        // 导入（含子文件夹）后直接播放这个文件夹；随机模式下从随机一首开始。
+        if(!musicLibrary.ImportFolder(chosen,music.Snapshot().shuffle))musicLibraryCoordinator.Failure("busy");
     }
     void StartLxSync() {
         StartLxSync(std::string{});
@@ -1894,7 +1895,9 @@ struct DesktopApplication::State {
             [this](std::size_t offset,std::size_t limit,std::string query){return musicLibrary.Page(offset,limit,std::move(query));},
             [this](std::string id){return musicLibrary.Remove(std::move(id));},
             [this](std::string id,MusicLibraryPlaybackAction action){return musicLibrary.Play(std::move(id),action);},
-            [this](const music::MusicSnapshot& snapshot){return musicLibrary.SaveQueue(snapshot);}
+            [this](const music::MusicSnapshot& snapshot){return musicLibrary.SaveQueue(snapshot);},
+            // 本 fork：按页面列表的排序组成播放队列。
+            [this](std::string id,std::vector<std::string> order){return musicLibrary.PlayOrdered(std::move(id),std::move(order));}
         },
         {
             [this]{return music.Snapshot().session;},

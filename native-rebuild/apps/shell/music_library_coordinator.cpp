@@ -75,6 +75,8 @@ void MusicLibraryCoordinator::Command(const ui::MusicLibraryCommand& command) {
                                                             : library_.page(command.offset, command.limit));
     }
     else if (command.action == "remove") accepted = library_.remove(command.id);
+    else if (command.action == "play" && !command.order.empty() && library_.playOrdered)
+        accepted = library_.playOrdered(command.id, command.order);
     else accepted = library_.play(command.id, command.action == "play" ? MusicLibraryPlaybackAction::Play :
         command.action == "enqueue" ? MusicLibraryPlaybackAction::Enqueue : MusicLibraryPlaybackAction::InsertNext);
     if (!accepted) Failure("busy");
@@ -161,7 +163,8 @@ void MusicLibraryCoordinator::Process(std::vector<MusicLibraryWorkerResult> resu
                 playback_.restoreQueue(*result.restoredQueue);
         }
         if (!result.error.empty()) continue;
-        if (result.action == MusicLibraryPlaybackAction::Play)
+        // A folder import that found no playable song carries no queue: keep the current one.
+        if (result.action == MusicLibraryPlaybackAction::Play && !result.playTracks.empty())
             playback_.playTracks(std::move(result.playTracks), std::move(result.playId));
         else if (result.action == MusicLibraryPlaybackAction::Enqueue || result.action == MusicLibraryPlaybackAction::InsertNext)
             playback_.enqueueTracks(std::move(result.playTracks), result.action == MusicLibraryPlaybackAction::InsertNext);

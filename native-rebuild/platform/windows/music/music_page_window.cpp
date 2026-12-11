@@ -533,8 +533,9 @@ struct MusicPageWindow::State : std::enable_shared_from_this<State> {
                     SUCCEEDED(args->get_WebMessageAsJson(&data)) && data) {
                     self->ready = true;
                     self->PostMaterialStatus();
-                    const auto length = wcsnlen(data, 8193);
-                    if (length <= 8192 && self->inbox.size() < 64) {
+                    // 32 KiB: a music-library play carries the list order (up to 512 ids). Each parser keeps its own bound.
+                    const auto length = wcsnlen(data, 32769);
+                    if (length <= 32768 && self->inbox.size() < 64) {
                         self->inbox.emplace_back(data, length);
                         if (!PostMessageW(self->hwnd, kDeliver, 0, 0))
                             self->inbox.pop_back();

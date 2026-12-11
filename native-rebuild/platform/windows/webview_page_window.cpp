@@ -661,8 +661,9 @@ struct WebViewPageWindow::State : std::enable_shared_from_this<State> {
                                 if(!PostMessageW(self->hwnd,kWallpaperCommandMessage,0,0))self->wallpaperCommands.pop_back();
                             }
                         }
-                        const auto length=wcsnlen(data,8193);
-                        if(!handled&&self->applicationHandler&&self->applicationCommands.size()<16&&length<=8192) {
+                        // 32 KiB: a music-library play carries the list order (up to 512 ids). Each parser keeps its own bound.
+                        const auto length=wcsnlen(data,32769);
+                        if(!handled&&self->applicationHandler&&self->applicationCommands.size()<16&&length<=32768) {
                             self->applicationCommands.emplace_back(data,length);
                             if(!PostMessageW(self->hwnd,kApplicationCommandMessage,0,0))self->applicationCommands.pop_back();
                         }

@@ -1,11 +1,13 @@
 #include "core/ui/music_library_protocol.h"
 #include "vendor/nlohmann/json.hpp"
+#include <algorithm>
 #include <set>
 
 namespace lume::ui {
 std::optional<MusicLibraryCommand> ParseMusicLibraryCommand(std::wstring_view message) noexcept {
     try {
-        if (message.size() > 4096) return {};
+        // A play command may carry the list order (up to 512 ids); everything else stays small.
+        if (message.size() > 32768) return {};
         bool invalid=false;
         std::set<std::string> keys;
         const auto json = nlohmann::json::parse(message.begin(),message.end(),
@@ -20,6 +22,29 @@ std::optional<MusicLibraryCommand> ParseMusicLibraryCommand(std::wstring_view me
             !json.at("action").is_string()) return {};
         MusicLibraryCommand command;
         command.action = json.at("action").get<std::string>();
+        const auto localId = [](const std::string& id) {
+            return id.size() > 6 && id.size() <= 96 && id.compare(0, 6, "local-") == 0 &&
+                id.find_first_not_of("0123456789", 6) == std::string::npos;
+        };
+        if (message.size() > 4096 && !(command.action == "play" && json.contains("order"))) return {};
+        if (command.action == "play" && json.contains("order")) {
+            // 本 fork：列表顺序，逗号分隔的本地 id；必须包含要播放的那首，且不重复。
+            if (json.size() != 5 || !json.at("id").is_string() || !json.at("order").is_string()) return {};
+            command.id = json.at("id").get<std::string>();
+            if (!localId(command.id)) return {};
+            const auto text = json.at("order").get<std::string>();
+            std::set<std::string> seen;
+            std::size_t start = 0;
+            while (start <= text.size()) {
+                const auto end = std::min(text.find(',', start), text.size());
+                auto item = text.substr(start, end - start);
+                if (!localId(item) || !seen.insert(item).second || command.order.size() >= kMaxMusicLibraryOrder) return {};
+                command.order.push_back(std::move(item));
+                start = end + 1;
+            }
+            if (!seen.count(command.id)) return {};
+            return command;
+        }
         if (command.action == "snapshot") {
             if (json.size() != 3) return {};
         } else if (command.action == "page") {
