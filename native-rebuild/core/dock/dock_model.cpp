@@ -284,11 +284,18 @@ bool Decode(const std::string& input, Preferences& output, const TextKey& pathKe
     } catch (...) { return false; }
 }
 
+// "Doubao.exe" -> "Doubao": programs show their name, not their file name.
+static std::string WithoutExe(std::string name) {
+    if (name.size() > 4 && (name.compare(name.size() - 4, 4, ".exe") == 0 || name.compare(name.size() - 4, 4, ".EXE") == 0 ||
+                            name.compare(name.size() - 4, 4, ".Exe") == 0))
+        name.resize(name.size() - 4);
+    return name;
+}
 std::string EntryName(std::string_view path) {
     const bool shortcut = EndsWith(path, ".lnk") || EndsWith(path, ".url");
     auto name = organizer::DisplayName(path, organizer::ItemKind::File);
     if (shortcut && name.size() > 4) name.resize(name.size() - 4);
-    return name;
+    return WithoutExe(std::move(name));
 }
 
 std::string CollectionKey(std::string_view id) { return "collection:" + std::string(id); }
@@ -443,7 +450,7 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
             const auto key = pathKey(app.executable);
             if (key.empty() || !shown.insert(key).second) continue;
             if (app.asWindows) continue;  // its window thumbnails stand for it
-            extra.push_back({Kind::Running, app.executable, app.name.empty() ? EntryName(app.executable) : app.name, true});
+            extra.push_back({Kind::Running, app.executable, app.name.empty() ? EntryName(app.executable) : WithoutExe(app.name), true});
         }
     }
     // Notification-area icons: most join the running programs in the middle
@@ -460,7 +467,7 @@ std::vector<Item> DockItems(const std::vector<std::string>& pinned, const std::v
             const auto key = pathKey(entry.executable);
             if (!key.empty() && !inDock.insert(key).second) continue;
         }
-        Item item{Kind::TrayIcon, entry.key, entry.name, false};
+        Item item{Kind::TrayIcon, entry.key, WithoutExe(entry.name), false};
         item.target = entry.iconId;
         item.runningProgram = entry.executable;
         (entry.right ? rightTray : extra).push_back(std::move(item));

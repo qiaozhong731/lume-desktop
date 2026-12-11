@@ -51,6 +51,9 @@ struct TrayIcon {
 std::vector<TrayIcon> TrayIcons();
 // Clicks the icon's tray button as the pointer would; false when it is gone.
 bool ClickTrayIcon(const std::string& key, bool right);
+// Clicks a tray icon of that program, for one that lives in the tray with no
+// window to activate (a player closed to the tray); false when it has none.
+bool ClickTrayIconOf(const std::string& executable, bool right);
 // Desktop shortcuts pinned to the Windows Start menu, as last read by
 // RefreshStartPinned (empty until the first read finishes).
 std::vector<std::string> StartPinnedPaths();

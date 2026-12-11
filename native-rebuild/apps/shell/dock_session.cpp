@@ -817,7 +817,9 @@ struct DockSession::Impl {
             launchpad.Hide();
             const auto target = !item.runningProgram.empty() ? item.runningProgram :
                 item.orderIndex < targets.size() ? targets[item.orderIndex] : item.path;
-            if (!dock_sources::ActivateProgram(target)) OpenOrganizerTarget(OrganizerWide(item.path));
+            // A program closed to the tray has no window: use its tray icon like a click there.
+            if (!dock_sources::ActivateProgram(target) && !dock_sources::ClickTrayIconOf(target, false))
+                OpenOrganizerTarget(OrganizerWide(item.path));
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         }
@@ -826,7 +828,7 @@ struct DockSession::Impl {
             // A running entry only switches windows. A stale entry or a focus
             // refusal must never start another instance.
             if (IsLumePath(item.path)) { if (openManager) openManager(); }
-            else dock_sources::ActivateProgram(item.path);
+            else if (!dock_sources::ActivateProgram(item.path)) dock_sources::ClickTrayIconOf(item.path, false);
             SetTimer(helper, SettleTimer, 600, nullptr);
             return;
         case dock::Kind::Window:

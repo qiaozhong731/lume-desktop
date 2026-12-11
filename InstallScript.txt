@@ -1,0 +1,9 @@
+1. 把系统托盘中的图片都拿出来放在 dock 中。其中蓝牙，usb图标，高清晰音频管理器，NVIDIA设置，这四个图标和控制中心放一起，放在最右边的dock分块内，其他的都放在中间的dock分块。
+2. 每次开启 lume 软件的时候，启动台自动读取固定在开始屏幕的图标，自动加载到启动台。
+3. 网易云播放音乐的收，即使灵动岛打开，选择开始音乐信息，灵动岛内依旧找不到网易云音乐
+修复上面三个问题，并打包
+
+
+cd D:\GitRepos\lume-desktop
+pwsh -File .\native-rebuild\tools\release\Build-Installer.ps1 -CheckOnly   # 先只校验环境
+pwsh -File .\native-rebuild\tools\release\Build-Installer.ps1              # 校验通过后编译并打包

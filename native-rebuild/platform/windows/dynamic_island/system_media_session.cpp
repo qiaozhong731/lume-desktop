@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <wincrypt.h>
@@ -87,7 +88,12 @@ struct SystemMediaSession::Impl {
                 }
                 try {
                     if (!manager) manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                    session = manager ? manager.GetCurrentSession() : nullptr;
+                    // GetCurrentSession() only exposes the session Windows considers
+                    // current, which is not always the one actually playing: a player
+                    // that starts from its own UI (NetEase Cloud Music and similar
+                    // desktop clients) can stay behind another app's session. Scan
+                    // every session and prefer the one that is playing.
+                    session = Pick(manager);
                     for (const auto& request : pending) Control(session, request);
                     if (!pending.empty()) { std::lock_guard lock(mutex); fastUntil = GetTickCount64() + 1500; }
                     auto media = Read(session, artworkKey, artwork);
@@ -102,6 +108,55 @@ struct SystemMediaSession::Impl {
             }
         }
         winrt::uninit_apartment();
+    }
+
+    // Best session to show: a playing one first, then the session Windows calls
+    // current, then a paused one. Ties go to the most recently updated timeline,
+    // so switching tracks or starting playback in any player promotes it.
+    static GlobalSystemMediaTransportControlsSession Pick(const GlobalSystemMediaTransportControlsSessionManager& manager) {
+        if (!manager) return nullptr;
+        using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+        GlobalSystemMediaTransportControlsSession current{nullptr};
+        try { current = manager.GetCurrentSession(); } catch (...) {}
+        winrt::hstring currentApp;
+        Status currentStatus = Status::Closed;
+        if (current) {
+            try { currentApp = current.SourceAppUserModelId(); } catch (...) {}
+            try { currentStatus = current.GetPlaybackInfo().PlaybackStatus(); } catch (...) {}
+        }
+        GlobalSystemMediaTransportControlsSession best{nullptr};
+        int bestScore = -1;
+        int64_t bestStamp = 0;
+        auto consider = [&](const GlobalSystemMediaTransportControlsSession& candidate) {
+            if (!candidate) return;
+            Status status = Status::Closed;
+            try { status = candidate.GetPlaybackInfo().PlaybackStatus(); } catch (...) { return; }
+            int score = 0;
+            switch (status) {
+                case Status::Playing: score = 300; break;
+                case Status::Changing: score = 250; break;
+                case Status::Opened: score = 200; break;
+                case Status::Paused: score = 100; break;
+                default: return;  // Closed/Stopped carry nothing to show
+            }
+            if (status == currentStatus && !currentApp.empty()) {
+                try {
+                    if (candidate.SourceAppUserModelId() == currentApp) score += 10;
+                } catch (...) {}
+            }
+            int64_t stamp = 0;
+            try { stamp = candidate.GetTimelineProperties().LastUpdatedTime().time_since_epoch().count(); } catch (...) {}
+            if (score > bestScore || (score == bestScore && stamp > bestStamp)) {
+                best = candidate;
+                bestScore = score;
+                bestStamp = stamp;
+            }
+        };
+        try {
+            for (const auto& candidate : manager.GetSessions()) consider(candidate);
+        } catch (...) {}
+        if (!best) consider(current);
+        return best ? best : current;
     }
 
     static std::optional<dynamic_island::Media> Read(const GlobalSystemMediaTransportControlsSession& session,

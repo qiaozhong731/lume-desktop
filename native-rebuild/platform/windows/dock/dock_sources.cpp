@@ -23,6 +23,25 @@
 #include <thread>
 
 namespace lume::platform::windows::dock_sources {
+// Diagnostics for "why does this program not show up / not come back": the
+// Dock writes what it saw and did to %TEMP%\\lume-dock.log (bounded, appended).
+namespace {
+void DockLog(const std::string& text) {
+    wchar_t temp[MAX_PATH + 2]{};
+    if (!GetTempPathW(MAX_PATH, temp)) return;
+    const auto path = std::filesystem::path(temp) / L"lume-dock.log";
+    std::error_code error;
+    if (std::filesystem::exists(path, error) && std::filesystem::file_size(path, error) > 256 * 1024) std::filesystem::remove(path, error);
+    std::ofstream out(path, std::ios::app | std::ios::binary);
+    if (!out) return;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    char stamp[40]{};
+    snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d ", now.wHour, now.wMinute, now.wSecond);
+    out << stamp << text << "\r\n";
+}
+}  // namespace
+
 namespace {
 std::wstring KnownFolder(REFKNOWNFOLDERID id) {
     PWSTR raw = nullptr;
@@ -236,6 +255,26 @@ bool ActivateWindow(std::uint64_t handle) {
 }
 
 namespace {
+// Which of a program's windows the Dock icon should bring back: the main one,
+// not a helper such as a topmost desktop-lyrics or overlay window. Minimized
+// windows are what the user just sent away, so they come next; then size.
+HWND PreferredWindow(const std::vector<HWND>& windows) {
+    HWND best = windows.front();
+    long long bestScore = -1;
+    for (const HWND window : windows) {
+        WINDOWPLACEMENT placement{};
+        placement.length = sizeof(placement);
+        long long area = 0;
+        if (GetWindowPlacement(window, &placement))
+            area = static_cast<long long>(placement.rcNormalPosition.right - placement.rcNormalPosition.left) *
+                   (placement.rcNormalPosition.bottom - placement.rcNormalPosition.top);
+        const auto extended = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        const long long tier = ((extended & (WS_EX_TOPMOST | WS_EX_TRANSPARENT)) ? 0 : 2) + (IsIconic(window) ? 1 : 0);
+        const long long score = (tier << 40) + std::max<long long>(area, 0);
+        if (score > bestScore) { bestScore = score; best = window; }
+    }
+    return best;
+}
 // Brings a window forward, preferring the popup the program last used (a
 // launcher's real UI is often an owned window). Returns whether the window
 // is now on screen; false means it could not even be restored (for example
@@ -273,16 +312,28 @@ bool ActivateProgram(const std::string& executable) {
     std::vector<HWND> mine;
     for (const auto& window : Windows())
         if (window.key == key) mine.push_back(window.handle);
-    if (mine.empty()) return false;
+    if (mine.empty()) { DockLog("activate " + executable + ": no window"); return false; }
     const HWND foreground = GetForegroundWindow();
     const auto current = std::find(mine.begin(), mine.end(), foreground);
-    HWND target = mine.front();
+    HWND target = PreferredWindow(mine);
+    std::string log = "activate " + executable + ": " + std::to_string(mine.size()) + " window(s)";
+    for (const HWND window : mine) {
+        wchar_t title[80]{};
+        GetWindowTextW(window, title, 80);
+        char line[64]{};
+        snprintf(line, sizeof(line), " {%llx iconic=%d topmost=%d} ", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(window)),
+                 IsIconic(window) ? 1 : 0, (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) ? 1 : 0);
+        log += line + OrganizerUtf8(title);
+    }
     if (current != mine.end()) {
-        if (mine.size() == 1) { ShowWindow(foreground, SW_MINIMIZE); return true; }
+        if (mine.size() == 1) { DockLog(log + " -> was in front, minimized"); ShowWindow(foreground, SW_MINIMIZE); return true; }
         // EnumWindows is top-down: the next window is the one behind the current.
         target = std::next(current) == mine.end() ? mine.front() : *std::next(current);
     }
-    return BringForward(target);
+    const bool ok = BringForward(target);
+    DockLog(log + " -> target " + std::to_string(reinterpret_cast<std::uintptr_t>(target)) + (ok ? " ok" : " FAILED") +
+            (IsIconic(target) ? " (still minimized)" : ""));
+    return ok;
 }
 
 bool CloseProgram(const std::string& executable) {
@@ -371,6 +422,7 @@ struct TrayData { HWND window; UINT id; UINT callback; DWORD reserved[2]; HICON 
 struct TrayButton {
     HWND bar = nullptr;
     TBBUTTON button{};
+    bool hidden = false;
     TrayData data{};
     std::wstring text;
     RECT rect{};
@@ -430,7 +482,7 @@ template <class Visit> void EachTrayButton(Visit visit) {
             LRESULT ok = 0;
             if (!SendQuick(bar, TB_GETBUTTON, static_cast<WPARAM>(i), reinterpret_cast<LPARAM>(remote.memory), ok) || !ok ||
                 !remote.Read(remote.memory, &item.button, sizeof(item.button))) continue;
-            if (item.button.fsState & TBSTATE_HIDDEN) continue;
+            item.hidden = (item.button.fsState & TBSTATE_HIDDEN) != 0;
             if (!item.button.dwData ||
                 !remote.Read(reinterpret_cast<const void*>(item.button.dwData), &item.data, sizeof(item.data))) continue;
             wchar_t text[256]{};
@@ -464,7 +516,8 @@ int RightRank(const std::wstring& tip, const std::wstring& exe) {
     if (Has(t, L"usb") || Has(t, L"safely remove") || Has(t, L"安全删除硬件")) return 2;
     if (Has(t, L"realtek") || Has(t, L"高清晰音频") || Has(t, L"高清音频") ||
         Has(t, L"hd audio") || Has(e, L"rtk") || Has(e, L"ravcpl") || Has(e, L"realtek")) return 3;
-    if (Has(t, L"nvidia") || Has(e, L"nvcpl") || Has(e, L"nvtray") || Has(e, L"nvdisplay") || Has(e, L"nvidia")) return 4;
+    if ((Has(t, L"nvidia") && (Has(t, L"\u8bbe\u7f6e") || Has(t, L"setting") || Has(t, L"control panel") || Has(t, L"\u63a7\u5236\u9762\u677f"))) ||
+        Has(e, L"nvcpl") || Has(e, L"nvtray")) return 4;
     return 0;
 }
 std::uint32_t Premultiply(std::uint32_t color) {
@@ -551,16 +604,18 @@ std::shared_ptr<const WidgetBitmap> GlyphTile(wchar_t glyph) {
     DeleteDC(dc);
     return result;
 }
-std::shared_ptr<const WidgetBitmap> BitmapFromIcon(HICON icon) {
+bool IconPixelsByInfo(HICON icon, int& width, int& height, std::vector<std::uint32_t>& pixels) {
     ICONINFO info{};
-    if (!GetIconInfo(icon, &info)) return nullptr;
+    if (!GetIconInfo(icon, &info)) return false;
     struct Free { ICONINFO& info; ~Free() { if (info.hbmColor) DeleteObject(info.hbmColor); if (info.hbmMask) DeleteObject(info.hbmMask); } } free{info};
-    if (!info.hbmColor) return nullptr;
+    if (!info.hbmColor) return false;
     BITMAP color{};
     if (!GetObjectW(info.hbmColor, sizeof(color), &color) || color.bmWidth <= 0 || color.bmHeight <= 0 ||
-        color.bmWidth > 256 || color.bmHeight > 256) return nullptr;
-    const int width = color.bmWidth, height = color.bmHeight;
-    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height), mask(pixels.size(), 0);
+        color.bmWidth > 256 || color.bmHeight > 256) return false;
+    width = color.bmWidth;
+    height = color.bmHeight;
+    pixels.assign(static_cast<std::size_t>(width) * height, 0);
+    std::vector<std::uint32_t> mask(pixels.size(), 0);
     BITMAPINFO header{};
     header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     header.bmiHeader.biWidth = width;
@@ -569,14 +624,14 @@ std::shared_ptr<const WidgetBitmap> BitmapFromIcon(HICON icon) {
     header.bmiHeader.biBitCount = 32;
     header.bmiHeader.biCompression = BI_RGB;
     const HDC dc = GetDC(nullptr);
-    if (!dc) return nullptr;
+    if (!dc) return false;
     bool ok = GetDIBits(dc, info.hbmColor, 0, static_cast<UINT>(height), pixels.data(), &header, DIB_RGB_COLORS) == height;
     if (ok && info.hbmMask) {
         BITMAPINFO maskHeader = header;
         GetDIBits(dc, info.hbmMask, 0, static_cast<UINT>(height), mask.data(), &maskHeader, DIB_RGB_COLORS);
     }
     ReleaseDC(nullptr, dc);
-    if (!ok) return nullptr;
+    if (!ok) return false;
     bool alpha = false;
     for (const auto pixel : pixels) alpha = alpha || (pixel >> 24) != 0;
     // Older icons carry no alpha: their AND mask says which pixels are opaque.
@@ -585,7 +640,63 @@ std::shared_ptr<const WidgetBitmap> BitmapFromIcon(HICON icon) {
             pixels[i] = ((mask[i] & 0xffffff) ? 0u : 0xff000000u) | (pixels[i] & 0xffffff);
     bool visible = false;
     for (auto& pixel : pixels) { pixel = Premultiply(pixel); visible = visible || (pixel >> 24) != 0; }
-    if (!visible) return nullptr;
+    return visible;
+}
+// Fallback for icons GetIconInfo cannot read: draw the icon on black and on
+// white; the difference gives each pixel's alpha and the black draw its
+// premultiplied color. Works for any icon, including old mask-only ones.
+bool IconPixelsByDrawing(HICON icon, int& width, int& height, std::vector<std::uint32_t>& pixels) {
+    constexpr int Side = 32;
+    const HDC screen = GetDC(nullptr);
+    if (!screen) return false;
+    const HDC dc = CreateCompatibleDC(screen);
+    ReleaseDC(nullptr, screen);
+    if (!dc) return false;
+    BITMAPINFO header{};
+    header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    header.bmiHeader.biWidth = Side;
+    header.bmiHeader.biHeight = -Side;
+    header.bmiHeader.biPlanes = 1;
+    header.bmiHeader.biBitCount = 32;
+    header.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    const HBITMAP dib = CreateDIBSection(dc, &header, DIB_RGB_COLORS, &bits, nullptr, 0);
+    bool visible = false;
+    if (dib && bits) {
+        const HGDIOBJ previous = SelectObject(dc, dib);
+        const std::size_t count = static_cast<std::size_t>(Side) * Side;
+        auto* surface = static_cast<std::uint32_t*>(bits);
+        std::vector<std::uint32_t> onBlack(count), onWhite(count);
+        for (int pass = 0; pass < 2; ++pass) {
+            std::fill(surface, surface + count, pass ? 0xffffffffu : 0xff000000u);
+            DrawIconEx(dc, 0, 0, icon, Side, Side, 0, nullptr, DI_NORMAL);
+            GdiFlush();
+            std::copy(surface, surface + count, (pass ? onWhite : onBlack).begin());
+        }
+        SelectObject(dc, previous);
+        pixels.assign(count, 0);
+        for (std::size_t i = 0; i < count; ++i) {
+            std::uint32_t alpha = 0;
+            for (int shift = 0; shift <= 16; shift += 8) {
+                const int black = (onBlack[i] >> shift) & 255, white = (onWhite[i] >> shift) & 255;
+                alpha = std::max<std::uint32_t>(alpha, static_cast<std::uint32_t>(std::clamp(255 - (white - black), 0, 255)));
+            }
+            std::uint32_t out = alpha << 24;
+            for (int shift = 0; shift <= 16; shift += 8)
+                out |= std::min<std::uint32_t>(alpha, (onBlack[i] >> shift) & 255) << shift;
+            pixels[i] = out;
+            visible = visible || alpha != 0;
+        }
+        width = height = Side;
+    }
+    if (dib) DeleteObject(dib);
+    DeleteDC(dc);
+    return visible;
+}
+std::shared_ptr<const WidgetBitmap> BitmapFromIcon(HICON icon) {
+    int width = 0, height = 0;
+    std::vector<std::uint32_t> pixels;
+    if (!IconPixelsByInfo(icon, width, height, pixels) && !IconPixelsByDrawing(icon, width, height, pixels)) return nullptr;
     // Tray icons are only 16-32 px, far smaller than a Dock tile. Stretching one
     // over the whole tile is what makes it blurry, so it sits at half size on a
     // soft glass tile (like a collection), smoothed once into a 128 px bitmap.
@@ -619,37 +730,64 @@ std::shared_ptr<const WidgetBitmap> BitmapFromIcon(HICON icon) {
 std::vector<TrayIcon> TrayIcons() {
     using Cached = std::pair<std::uintptr_t, std::shared_ptr<const WidgetBitmap>>;
     static std::map<std::string, Cached> cache;
+    // The scan runs every few seconds, and some icons change all the time (a
+    // network icon swapping pictures, a player's song in its tooltip). The log is
+    // written only when what the Dock does with the icons changes: which icons
+    // there are, and whether each is shown (as which program) or skipped (why).
+    static std::string lastSignature;
     std::map<std::string, Cached> next;
     std::vector<std::pair<int, TrayIcon>> found;
     std::set<std::string> seen;
+    std::string log = "tray scan\r\n";
+    std::string signature;
     EachTrayButton([&](const TrayButton& button) {
-        if (!button.data.window || !button.data.icon) return false;
+        // Hidden buttons (Task Manager's per-core meters and the like) are never shown: not worth a line.
+        if (button.hidden) return false;
+        const auto key = TrayKey(button.data);
+        const auto tip = OrganizerUtf8(button.text.substr(0, button.text.find_first_of(L"\r\n")));
+        char head[160]{};
+        snprintf(head, sizeof(head), "  [%s] cb=%x id=%x tip=", key.c_str(), button.data.callback, button.data.id);
+        const auto skip = [&](const char* reason) {
+            log += head + tip + " -> skip: " + reason + "\r\n";
+            signature += key + " skip " + reason + "\n";
+            return false;
+        };
+        if (!button.data.window) return skip("no owner window");
         DWORD pid = 0;
         GetWindowThreadProcessId(button.data.window, &pid);
-        if (!pid || pid == GetCurrentProcessId()) return false;  // Lume's own tray menu stays where it is
-        const auto key = TrayKey(button.data);
-        if (!seen.insert(key).second) return false;
+        if (!pid) return skip("owner window gone");
+        if (pid == GetCurrentProcessId()) return skip("Lume itself");
+        if (!seen.insert(key).second) return skip("duplicate");
         const auto image = ImagePath(pid);
         const int rank = RightRank(button.text, image);
+        // Bluetooth, USB, the Realtek audio manager and NVIDIA settings stay in the system tray only.
+        if (rank) return skip("kept in the system tray");
         const bool explorer = !image.empty() && _wcsicmp(std::filesystem::path(image).filename().c_str(), L"explorer.exe") == 0;
         // Explorer's own volume, network, battery and input icons duplicate the control center.
-        if (explorer && !rank) return false;
+        if (explorer && !rank) return skip("Explorer system icon");
+        // Windows Update's "important updates missing" notice is not a program of the user's.
+        if (!image.empty() && _wcsicmp(std::filesystem::path(image).filename().c_str(), L"MusNotifyIcon.exe") == 0)
+            return skip("Windows Update notice");
         const auto handle = reinterpret_cast<std::uintptr_t>(button.data.icon);
         Cached entry;
         const auto old = cache.find(key);
         if (old != cache.end() && old->second.first == handle && old->second.second) entry = old->second;
-        else {
+        else if (button.data.icon) {
             // Bluetooth and USB: crisp system glyphs instead of the 16 px tray picture.
             auto glyph = rank == 1 ? GlyphTile(L'\uE702') : rank == 2 ? GlyphTile(L'\uE88E') : nullptr;
             entry = {handle, glyph ? glyph : BitmapFromIcon(button.data.icon)};
         }
         next[key] = entry;
-        if (!entry.second) return false;
         TrayIcon icon;
         icon.key = key;
         const auto stem = image.empty() ? std::wstring{} : std::filesystem::path(image).stem().wstring();
         // Some programs use their file name as the tooltip ("Doubao.exe"): show it without the extension.
-        std::wstring label = button.text.empty() ? stem : button.text;
+        // Prefer the program's own name (like the running list) over a tooltip such as
+        // "Open Doubao window" or the current song; otherwise the tooltip's first line.
+        std::wstring label = button.text.substr(0, button.text.find_first_of(L"\r\n"));
+        if (rank == 0 && !explorer && !image.empty())
+            if (const auto product = Description(image); !product.empty()) label = product;
+        if (label.empty()) label = stem;
         if (label.size() > 4 && _wcsicmp(label.c_str() + label.size() - 4, L".exe") == 0) label.resize(label.size() - 4);
         icon.name = OrganizerUtf8(label);
         // A program's own icon is large and sharp; Explorer's (Bluetooth, USB) can only use the tray picture.
@@ -659,11 +797,15 @@ std::vector<TrayIcon> TrayIcons() {
         snprintf(id, sizeof(id), "%llx", static_cast<unsigned long long>(handle));
         icon.iconId = id;
         icon.right = rank > 0;
-        icon.bitmap = entry.second;
+        icon.bitmap = entry.second;  // may be null: the Dock then uses the program's icon or a plain tile
+        log += head + tip + " -> shown, exe=" + (icon.executable.empty() ? std::string("(none)") : icon.executable) +
+               (icon.bitmap ? "" : " (no picture)") + "\r\n";
+        signature += key + " shown " + icon.executable + "\n";
         found.push_back({rank, std::move(icon)});
         return false;
     });
     cache = std::move(next);
+    if (signature != lastSignature) { lastSignature = std::move(signature); DockLog(log); }
     std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::vector<TrayIcon> icons;
     icons.reserve(found.size());
@@ -671,22 +813,90 @@ std::vector<TrayIcon> TrayIcons() {
     return icons;
 }
 
+namespace {
+// Sends the click the way Explorer would, straight to the program's tray
+// window. Explorer's own (legacy) tray toolbar may be a stand-in on Windows 11
+// and ignore clicks, so it is only the fallback.
+//
+// A tray icon speaks one of two callback dialects, and Explorer's record does
+// not say which. Legacy icons get wParam = icon id, lParam = mouse message.
+// NOTIFYICON_VERSION_4 icons (Qt's QSystemTrayIcon, so WeChat 4 / Weixin.exe)
+// get wParam = anchor point, lParam = MAKELPARAM(message, icon id), and only
+// act on NIN_SELECT for a left click and WM_CONTEXTMENU for a right one; they
+// ignore the legacy WM_LBUTTONUP, so such a program never came back. Both are
+// sent, the way Explorer itself follows the button messages with NIN_SELECT.
+// A legacy icon reads lParam whole, so the version-4 messages (which carry the
+// id in the high word) do not match its cases; for id 0 the two forms of the
+// button messages coincide, so those are sent only once.
+#ifndef NIN_SELECT
+#define NIN_SELECT (WM_USER + 0)
+#endif
+bool ClickButton(const TrayButton& button, bool right) {
+    DWORD pid = 0;
+    if (button.data.window && IsWindow(button.data.window)) GetWindowThreadProcessId(button.data.window, &pid);
+    const BOOL allowed = pid ? AllowSetForegroundWindow(pid) : AllowSetForegroundWindow(ASFW_ANY);
+    const DWORD allowError = allowed ? 0 : GetLastError();
+    char head[200]{};
+    snprintf(head, sizeof(head), "tray click [%s] %s pid=%lu cb=%x id=%x allowFg=%d(err=%lu) fg=%llx", TrayKey(button.data).c_str(),
+             right ? "right" : "left", pid, button.data.callback, button.data.id, allowed ? 1 : 0, allowError,
+             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(GetForegroundWindow())));
+    if (pid && button.data.callback) {
+        const HWND to = button.data.window;
+        const UINT callback = button.data.callback;
+        const UINT id = button.data.id;
+        POINT anchor{};
+        GetCursorPos(&anchor);
+        const WPARAM at = MAKEWPARAM(static_cast<WORD>(anchor.x), static_cast<WORD>(anchor.y));
+        const UINT down = right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN;
+        const UINT up = right ? WM_RBUTTONUP : WM_LBUTTONUP;
+        const UINT select = right ? WM_CONTEXTMENU : NIN_SELECT;
+        bool posted = PostMessageW(to, callback, id, down) != FALSE;
+        posted = PostMessageW(to, callback, id, up) != FALSE && posted;
+        if (id != 0) {
+            posted = PostMessageW(to, callback, at, MAKELPARAM(down, id)) != FALSE && posted;
+            posted = PostMessageW(to, callback, at, MAKELPARAM(up, id)) != FALSE && posted;
+        }
+        posted = PostMessageW(to, callback, at, MAKELPARAM(select, id)) != FALSE && posted;
+        DockLog(std::string(head) + " -> posted legacy+v4 to owner " + (posted ? "ok" : "FAILED err=" + std::to_string(GetLastError())));
+        return true;
+    }
+    if (button.rect.right <= button.rect.left) { DockLog(std::string(head) + " -> no callback and no button rect, gave up"); return false; }
+    DockLog(std::string(head) + " -> no callback, clicking Explorer's toolbar button");
+    const LPARAM at = MAKELPARAM((button.rect.left + button.rect.right) / 2, (button.rect.top + button.rect.bottom) / 2);
+    PostMessageW(button.bar, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, right ? MK_RBUTTON : MK_LBUTTON, at);
+    PostMessageW(button.bar, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
+    return true;
+}
+}  // namespace
+
 bool ClickTrayIcon(const std::string& key, bool right) {
     bool clicked = false;
     EachTrayButton([&](const TrayButton& button) {
-        if (TrayKey(button.data) != key) return false;
-        if (button.rect.right > button.rect.left) {
-            // Let the program's popup take the foreground, then click its own
-            // toolbar button as the pointer would: Explorer forwards it with the
-            // icon's notification version, so every program sees the usual events.
-            AllowSetForegroundWindow(ASFW_ANY);
-            const LPARAM at = MAKELPARAM((button.rect.left + button.rect.right) / 2, (button.rect.top + button.rect.bottom) / 2);
-            PostMessageW(button.bar, right ? WM_RBUTTONDOWN : WM_LBUTTONDOWN, right ? MK_RBUTTON : MK_LBUTTON, at);
-            PostMessageW(button.bar, right ? WM_RBUTTONUP : WM_LBUTTONUP, 0, at);
-            clicked = true;
-        }
+        if (button.hidden || TrayKey(button.data) != key) return false;
+        clicked = ClickButton(button, right);
         return true;
     });
+    if (!clicked) DockLog("tray click [" + key + "]: no visible tray button with that key (icon gone or re-added)");
+    return clicked;
+}
+
+bool ClickTrayIconOf(const std::string& executable, bool right) {
+    const auto wanted = PathKey(executable);
+    if (wanted.empty()) return false;
+    bool clicked = false;
+    EachTrayButton([&](const TrayButton& button) {
+        DWORD pid = 0;
+        if (button.hidden || !button.data.window) return false;
+        GetWindowThreadProcessId(button.data.window, &pid);
+        if (!pid || pid == GetCurrentProcessId()) return false;
+        const auto image = ImagePath(pid);
+        if (image.empty()) return false;
+        const auto normalized = organizer::NormalizeLocalPath(OrganizerUtf8(image));
+        if (!normalized || PathKey(*normalized) != wanted) return false;
+        clicked = ClickButton(button, right);
+        return clicked;
+    });
+    if (!clicked) DockLog("tray click of " + executable + ": no tray icon of that program");
     return clicked;
 }
 
@@ -709,16 +919,18 @@ std::string ReadText(const std::wstring& path) {
         static_cast<unsigned char>(bytes[2]) == 0xbf) bytes.erase(0, 3);
     return bytes;
 }
-void CollectJson(const nlohmann::json& node, std::vector<std::string>& links, std::vector<std::string>& ids) {
+void CollectJson(const nlohmann::json& node, std::vector<std::string>& links, std::vector<std::string>& ids,
+                 std::vector<std::string>& packaged) {
     if (node.is_object()) {
         for (auto it = node.begin(); it != node.end(); ++it) {
             if (it.value().is_string()) {
                 if (it.key() == "desktopAppLink") links.push_back(it.value().get<std::string>());
                 else if (it.key() == "desktopAppId") ids.push_back(it.value().get<std::string>());
-            } else CollectJson(it.value(), links, ids);
+                else if (it.key() == "packagedAppId") packaged.push_back(it.value().get<std::string>());
+            } else CollectJson(it.value(), links, ids, packaged);
         }
     } else if (node.is_array()) {
-        for (const auto& child : node) CollectJson(child, links, ids);
+        for (const auto& child : node) CollectJson(child, links, ids, packaged);
     }
 }
 void CollectXml(const std::string& text, const std::string& attribute, std::vector<std::string>& out) {
@@ -760,6 +972,41 @@ std::wstring ResolveDesktopId(const std::wstring& id) {
     }
     return id;
 }
+// Store (packaged) apps have no file to list: make a shortcut to the app's
+// Start entry so the launchpad can show its icon and start it. Needs COM.
+std::wstring PackagedShortcut(const std::wstring& appId) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (FAILED(SHParseDisplayName((L"shell:AppsFolder\\" + appId).c_str(), nullptr, &pidl, 0, nullptr)) || !pidl) return {};
+    std::wstring name, result;
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(SHCreateItemFromIDList(pidl, IID_PPV_ARGS(&item))) && item) {
+        PWSTR display = nullptr;
+        if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &display)) && display) name = display;
+        CoTaskMemFree(display);
+        item->Release();
+    }
+    if (name.empty()) name = appId.substr(0, appId.find(L'!'));
+    for (auto& c : name)
+        if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+    const auto base = KnownFolder(FOLDERID_LocalAppData);
+    if (!base.empty() && !name.empty()) {
+        const auto directory = std::filesystem::path(base) / L"Lume" / L"start-pins";
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        const auto file = (directory / (name + L".lnk")).wstring();
+        IShellLinkW* link = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) && link) {
+            IPersistFile* persist = nullptr;
+            if (SUCCEEDED(link->SetIDList(pidl)) && SUCCEEDED(link->QueryInterface(IID_PPV_ARGS(&persist))) && persist) {
+                if (SUCCEEDED(persist->Save(file.c_str(), TRUE))) result = file;
+                persist->Release();
+            }
+            link->Release();
+        }
+    }
+    CoTaskMemFree(pidl);
+    return result;
+}
 std::vector<std::string> LoadStartPinned() {
     std::vector<std::string> paths;
     wchar_t temp[MAX_PATH + 2]{};
@@ -784,15 +1031,16 @@ std::vector<std::string> LoadStartPinned() {
         if (WaitForSingleObject(process.hProcess, 30000) != WAIT_OBJECT_0) TerminateProcess(process.hProcess, 1);
         CloseHandle(process.hThread);
         CloseHandle(process.hProcess);
-        std::vector<std::string> links, ids;
+        std::vector<std::string> links, ids, packaged;
         if (FileExists(file)) {
             const auto text = ReadText(file);
             if (std::wstring(extension) == L".json") {
                 const auto json = nlohmann::json::parse(text, nullptr, false);
-                if (!json.is_discarded()) CollectJson(json, links, ids);
+                if (!json.is_discarded()) CollectJson(json, links, ids, packaged);
             } else {
                 CollectXml(text, "DesktopApplicationLinkPath", links);
                 CollectXml(text, "DesktopApplicationID", ids);
+                CollectXml(text, "AppUserModelID", packaged);
             }
             DeleteFileW(file.c_str());
         }
@@ -804,6 +1052,11 @@ std::vector<std::string> LoadStartPinned() {
         };
         for (const auto& link : links) add(ExpandVariables(OrganizerWide(link)));
         for (const auto& id : ids) add(ResolveDesktopId(ExpandVariables(OrganizerWide(id))));
+        if (!packaged.empty()) {
+            const bool comReady = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+            for (const auto& id : packaged) add(PackagedShortcut(OrganizerWide(id)));
+            if (comReady) CoUninitialize();
+        }
         if (!paths.empty()) break;
     }
     return paths;
