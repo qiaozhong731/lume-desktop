@@ -156,6 +156,12 @@ export function createAppMusic({ bridge, content, getState, showNotice, t,
       return true;
     }
     if (musicRuntime?.receive(event.message)) return true;
+    // The shell posts MV state on every music pass, unchanged or not, so a music
+    // view that loads later still gets a frame. Only the music view uses it:
+    // letting it fall through re-rendered the whole page on every tick, which ate
+    // clicks and, on a wallpaper detail, restarted the preview, whose restart
+    // posted MV state again (a loop that froze the page).
+    if (event.message.type === "music-mv-state") return true;
     if (event.message.type === "music-state") {
       const previousKey = musicState.current ? `${musicState.session}:${musicState.current.id}:${musicState.current.source}` : "";
       musicState = normalizeMusicState(event.message, musicState);
